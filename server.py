@@ -22,11 +22,10 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal
-from urllib.parse import parse_qs, parse_qsl, urlparse
+from urllib.parse import parse_qs, urlparse
 
 import httpx
 from mcp.server import MCPServer
-from mcp.server.auth.routes import REVOCATION_PATH
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
@@ -34,7 +33,6 @@ from pydantic import BaseModel, Field, ValidationError
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
-from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from oauth import (
     EXPIRED_PAGE,
@@ -549,69 +547,6 @@ def _verify_password(provider: BugsinkOAuthProvider, request: Request, attempt: 
     return PasswordVerdict(ip, 200, "", 0)
 
 
-def _needs_client_secret(scope: Scope, body: bytes) -> bool:
-    content_type = next((v for k, v in scope["headers"] if k == b"content-type"), b"")
-    if not content_type.startswith(b"application/x-www-form-urlencoded"):
-        return False
-    fields = parse_qsl(body.decode("latin-1"), keep_blank_values=True)
-    return all(name != "client_secret" for name, _ in fields)
-
-
-class PublicClientRevocation:
-    """Make /revoke reachable for a client registered with no secret.
-
-    RFC 7009 §2.1 lets a public client revoke with only its client_id, and the SDK's
-    ClientAuthenticator handles token_endpoint_auth_method "none" correctly — but
-    mcp 2.1.1 declares `client_secret: str | None` with no default on RevocationRequest,
-    so pydantic rejects the request for the field's absence. Every client claude.ai
-    registers is public, which left the advertised endpoint dead for all of them.
-
-    Supplying the empty field weakens nothing: RevocationHandler authenticates the client
-    before it parses this model, so a client that registered with a secret still has to
-    present the real one, and a client_secret_basic client is unaffected either way.
-    """
-
-    def __init__(self, app: ASGIApp, path: str = REVOCATION_PATH) -> None:
-        self.app = app
-        self.path = path
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or scope["method"] != "POST" or scope["path"] != self.path:
-            await self.app(scope, receive, send)
-            return
-
-        body = b""
-        trailing: Message | None = None
-        while True:
-            message = await receive()
-            if message["type"] != "http.request":  # a disconnect mid-body
-                trailing = message
-                break
-            body += message.get("body", b"")
-            if not message.get("more_body", False):
-                break
-
-        if _needs_client_secret(scope, body):
-            body += (b"&" if body else b"") + b"client_secret="
-            scope = dict(scope)
-            scope["headers"] = [(k, v) for k, v in scope["headers"] if k != b"content-length"]
-            scope["headers"].append((b"content-length", str(len(body)).encode()))
-
-        replayed = False
-
-        async def replay() -> Message:
-            nonlocal replayed, trailing
-            if not replayed:
-                replayed = True
-                return {"type": "http.request", "body": body, "more_body": False}
-            if trailing is not None:
-                message, trailing = trailing, None
-                return message
-            return await receive()
-
-        await self.app(scope, replay, send)
-
-
 def build_server(config: Config) -> MCPServer:
     """Build the MCP server and its auth provider.
 
@@ -654,6 +589,9 @@ def build_server(config: Config) -> MCPServer:
             ),
             revocation_options=RevocationOptions(enabled=True),
             required_scopes=[SCOPE],
+            # a refreshed access token carries no resource, so the check would refuse every
+            # connector after its first refresh
+            validate_token_resource=False,
         ),
     )
 
@@ -723,17 +661,13 @@ def build_server(config: Config) -> MCPServer:
 
 
 def build_app(config: Config) -> Starlette:
-    app = build_server(config).streamable_http_app(
+    return build_server(config).streamable_http_app(
         stateless_http=True,
         transport_security=TransportSecuritySettings(
             allowed_hosts=[config.public_host, f"{config.public_host}:*"],
             allowed_origins=[f"https://{config.public_host}"],
         ),
     )
-    # the SDK mounts its auth routes before custom_route ones, so /revoke cannot be
-    # overridden by a route of our own — it gets fixed on the way in instead
-    app.add_middleware(PublicClientRevocation)
-    return app
 
 
 app = build_app(Config.from_env())
